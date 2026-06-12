@@ -1,0 +1,444 @@
+using UnityEngine;
+using UnityEngine.UI;
+
+/// <summary>
+/// Симуляция ультразвукового дальномера (принцип эхолокации).
+///
+/// Пьезоизлучатель посылает короткий ультразвуковой импульс, волна
+/// распространяется в среде, отражается от цели и возвращается к приёмнику.
+/// Расстояние вычисляется по времени пролёта: d = c * t / 2.
+///
+/// Скрипт сам строит всю сцену (излучатель, цель, волны, камеру, свет, UI),
+/// поэтому достаточно повесить его на пустой GameObject в пустой сцене и
+/// нажать Play.
+///
+/// Управление:
+///   ПРОБЕЛ        — послать одиночный импульс
+///   ← / → (A / D) — двигать цель ближе/дальше
+///   P             — включить/выключить автоматические импульсы
+///   1 / 2 / 3     — среда: воздух / вода / сталь (меняется скорость звука)
+/// </summary>
+public class SonarSimulation : MonoBehaviour
+{
+    // ------------------------- Параметры -------------------------
+
+    [Header("Физика (масштаб сцены: 1 юнит = 1 м, звук замедлен для наглядности)")]
+    [Tooltip("Скорость волны в сцене, м/с (замедленная для визуализации)")]
+    public float visualSpeedFactor = 0.02f; // волна в сцене летит в 50 раз медленнее реальной
+
+    [Tooltip("Интервал автоматических импульсов, с")]
+    public float pulseInterval = 4f;
+
+    public bool autoPulse = true;
+
+    // Реальные скорости звука в средах, м/с
+    private readonly string[] mediumNames = { "Воздух (20°C)", "Вода", "Сталь" };
+    private readonly float[] mediumSpeeds = { 343f, 1480f, 5900f };
+    private int mediumIndex = 0;
+
+    // ------------------------- Объекты сцены -------------------------
+
+    private Transform emitter;     // пьезоизлучатель (приёмопередатчик)
+    private Transform target;      // цель (отражающая стенка)
+    private LineRenderer txRing;   // фронт зондирующего импульса
+    private LineRenderer rxRing;   // фронт отражённого импульса (эха)
+    private Text infoText;
+    private Text helpText;
+    private RawImage scopeImage;   // «осциллограф» (А-скан)
+    private Texture2D scopeTex;
+
+    // ------------------------- Состояние -------------------------
+
+    private bool txActive, rxActive;
+    private float txRadius, rxRadius;
+    private float emitTime = -1f;
+    private float tofScene = -1f;       // время пролёта в сцене, с
+    private float measuredDist = -1f;   // измеренное расстояние, м
+    private float autoTimer;
+
+    private const float EmitterX = -9f;
+    private const float MinTargetX = -4f;
+    private const float MaxTargetX = 9f;
+    private const int RingPoints = 96;
+    private const int ScopeW = 560, ScopeH = 140;
+
+    private float SceneSpeed => mediumSpeeds[mediumIndex] * visualSpeedFactor;
+    private float Dist => Vector3.Distance(emitter.position, target.position);
+
+    // ==================================================================
+    //  Построение сцены
+    // ==================================================================
+
+    private void Start()
+    {
+        BuildEnvironment();
+        BuildEmitterAndTarget();
+        txRing = MakeRing(new Color(0.2f, 0.9f, 1f));
+        rxRing = MakeRing(new Color(1f, 0.6f, 0.1f));
+        BuildCameraAndLight();
+        BuildUI();
+        autoTimer = 1f; // первый импульс через секунду
+    }
+
+    private Material MakeMat(Color c)
+    {
+        Shader sh = Shader.Find("Universal Render Pipeline/Lit");
+        if (sh == null) sh = Shader.Find("HDRP/Lit");
+        if (sh == null) sh = Shader.Find("Standard");
+        var m = new Material(sh);
+        m.color = c;
+        if (m.HasProperty("_BaseColor")) m.SetColor("_BaseColor", c);
+        return m;
+    }
+
+    private void BuildEnvironment()
+    {
+        var ground = GameObject.CreatePrimitive(PrimitiveType.Plane);
+        ground.name = "Ground";
+        ground.transform.localScale = new Vector3(2.6f, 1f, 1.6f); // 26 x 16 м
+        ground.GetComponent<Renderer>().material = MakeMat(new Color(0.10f, 0.12f, 0.16f));
+
+        // Метровая разметка вдоль оси измерения
+        for (int x = (int)EmitterX; x <= (int)MaxTargetX + 1; x++)
+        {
+            var tick = GameObject.CreatePrimitive(PrimitiveType.Cube);
+            tick.name = "Tick_" + x;
+            bool five = ((x - (int)EmitterX) % 5) == 0;
+            tick.transform.position = new Vector3(x, 0.012f, 0f);
+            tick.transform.localScale = new Vector3(0.05f, 0.02f, five ? 1.2f : 0.5f);
+            tick.GetComponent<Renderer>().material =
+                MakeMat(five ? new Color(0.65f, 0.7f, 0.8f) : new Color(0.3f, 0.34f, 0.42f));
+            Destroy(tick.GetComponent<Collider>());
+        }
+    }
+
+    private void BuildEmitterAndTarget()
+    {
+        // Пьезоизлучатель: корпус + «мембрана»
+        var body = GameObject.CreatePrimitive(PrimitiveType.Cylinder);
+        body.name = "Emitter";
+        body.transform.position = new Vector3(EmitterX, 0.6f, 0f);
+        body.transform.localScale = new Vector3(0.8f, 0.6f, 0.8f);
+        body.GetComponent<Renderer>().material = MakeMat(new Color(0.2f, 0.55f, 1f));
+        emitter = body.transform;
+
+        var cap = GameObject.CreatePrimitive(PrimitiveType.Sphere);
+        cap.name = "EmitterCap";
+        cap.transform.SetParent(body.transform, false);
+        cap.transform.localPosition = new Vector3(0f, 1.1f, 0f);
+        cap.transform.localScale = new Vector3(0.7f, 0.35f, 0.7f);
+        cap.GetComponent<Renderer>().material = MakeMat(new Color(0.7f, 0.85f, 1f));
+
+        // Цель — отражающая стенка
+        var wall = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        wall.name = "Target";
+        wall.transform.position = new Vector3(4f, 0.9f, 0f);
+        wall.transform.localScale = new Vector3(0.35f, 1.8f, 4.5f);
+        wall.GetComponent<Renderer>().material = MakeMat(new Color(0.95f, 0.45f, 0.2f));
+        target = wall.transform;
+    }
+
+    private LineRenderer MakeRing(Color c)
+    {
+        var go = new GameObject("Ring");
+        var lr = go.AddComponent<LineRenderer>();
+        lr.positionCount = RingPoints;
+        lr.loop = true;
+        lr.useWorldSpace = true;
+        lr.widthMultiplier = 0.16f;
+        var sh = Shader.Find("Sprites/Default");
+        lr.material = sh != null ? new Material(sh) : new Material(Shader.Find("Unlit/Color"));
+        lr.startColor = c;
+        lr.endColor = c;
+        lr.enabled = false;
+        return lr;
+    }
+
+    private void BuildCameraAndLight()
+    {
+        var cam = Camera.main;
+        if (cam == null)
+        {
+            var cgo = new GameObject("Main Camera");
+            cgo.tag = "MainCamera";
+            cam = cgo.AddComponent<Camera>();
+            cgo.AddComponent<AudioListener>();
+        }
+        cam.transform.position = new Vector3(0f, 16f, -9f);
+        cam.transform.rotation = Quaternion.Euler(58f, 0f, 0f);
+        cam.backgroundColor = new Color(0.03f, 0.04f, 0.07f);
+        cam.clearFlags = CameraClearFlags.SolidColor;
+
+        var lgo = new GameObject("Sun");
+        var light = lgo.AddComponent<Light>();
+        light.type = LightType.Directional;
+        light.intensity = 1.4f;
+        lgo.transform.rotation = Quaternion.Euler(55f, -35f, 0f);
+    }
+
+    private Text MakeText(Transform parent, Vector2 anchorMin, Vector2 anchorMax,
+                          Vector2 offMin, Vector2 offMax, int size, TextAnchor align)
+    {
+        var go = new GameObject("Text");
+        go.transform.SetParent(parent, false);
+        var t = go.AddComponent<Text>();
+        t.font = Resources.GetBuiltinResource<Font>("LegacyRuntime.ttf");
+        t.fontSize = size;
+        t.color = Color.white;
+        t.alignment = align;
+        t.horizontalOverflow = HorizontalWrapMode.Overflow;
+        t.verticalOverflow = VerticalWrapMode.Overflow;
+        var rt = t.rectTransform;
+        rt.anchorMin = anchorMin; rt.anchorMax = anchorMax;
+        rt.offsetMin = offMin; rt.offsetMax = offMax;
+        return t;
+    }
+
+    private void BuildUI()
+    {
+        var cgo = new GameObject("Canvas");
+        var canvas = cgo.AddComponent<Canvas>();
+        canvas.renderMode = RenderMode.ScreenSpaceOverlay;
+        var scaler = cgo.AddComponent<CanvasScaler>();
+        scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
+        scaler.referenceResolution = new Vector2(1600, 900);
+        cgo.AddComponent<GraphicRaycaster>();
+
+        infoText = MakeText(cgo.transform, new Vector2(0, 1), new Vector2(0, 1),
+            new Vector2(24, -260), new Vector2(620, -20), 26, TextAnchor.UpperLeft);
+
+        helpText = MakeText(cgo.transform, new Vector2(1, 1), new Vector2(1, 1),
+            new Vector2(-560, -190), new Vector2(-20, -20), 20, TextAnchor.UpperRight);
+        helpText.color = new Color(0.8f, 0.85f, 0.95f);
+        helpText.text =
+            "ПРОБЕЛ — одиночный импульс\n" +
+            "\u2190 / \u2192 (A/D) — двигать цель\n" +
+            "P — авто-импульсы вкл/выкл\n" +
+            "1 — воздух   2 — вода   3 — сталь";
+
+        // Осциллограф (А-скан)
+        var sgo = new GameObject("Scope");
+        sgo.transform.SetParent(cgo.transform, false);
+        scopeImage = sgo.AddComponent<RawImage>();
+        var rt = scopeImage.rectTransform;
+        rt.anchorMin = new Vector2(0.5f, 0f);
+        rt.anchorMax = new Vector2(0.5f, 0f);
+        rt.pivot = new Vector2(0.5f, 0f);
+        rt.anchoredPosition = new Vector2(0f, 18f);
+        rt.sizeDelta = new Vector2(ScopeW * 1.5f, ScopeH * 1.5f);
+        scopeTex = new Texture2D(ScopeW, ScopeH, TextureFormat.RGBA32, false);
+        scopeTex.filterMode = FilterMode.Point;
+        scopeImage.texture = scopeTex;
+
+        var label = MakeText(sgo.transform, new Vector2(0, 1), new Vector2(1, 1),
+            new Vector2(4, 0), new Vector2(0, 26), 20, TextAnchor.LowerLeft);
+        label.text = "А-скан: зондирующий импульс (голубой) и эхо-сигнал (оранжевый)";
+        label.color = new Color(0.7f, 0.75f, 0.85f);
+    }
+
+    // ==================================================================
+    //  Логика симуляции
+    // ==================================================================
+
+    private void Update()
+    {
+        HandleInput();
+
+        if (autoPulse)
+        {
+            autoTimer -= Time.deltaTime;
+            if (autoTimer <= 0f) { EmitPulse(); autoTimer = pulseInterval; }
+        }
+
+        StepWaves();
+        UpdateRings();
+        UpdateInfo();
+        DrawScope();
+    }
+
+    private void HandleInput()
+    {
+#if ENABLE_INPUT_SYSTEM
+        // Новая Input System (по умолчанию в Unity 6)
+        var kb = UnityEngine.InputSystem.Keyboard.current;
+        if (kb == null) return;
+
+        if (kb.spaceKey.wasPressedThisFrame) EmitPulse();
+        if (kb.pKey.wasPressedThisFrame) autoPulse = !autoPulse;
+        if (kb.digit1Key.wasPressedThisFrame) mediumIndex = 0;
+        if (kb.digit2Key.wasPressedThisFrame) mediumIndex = 1;
+        if (kb.digit3Key.wasPressedThisFrame) mediumIndex = 2;
+
+        float move = 0f;
+        if (kb.rightArrowKey.isPressed || kb.dKey.isPressed) move += 1f;
+        if (kb.leftArrowKey.isPressed || kb.aKey.isPressed) move -= 1f;
+#else
+        // Старый Input Manager
+        if (Input.GetKeyDown(KeyCode.Space)) EmitPulse();
+        if (Input.GetKeyDown(KeyCode.P)) autoPulse = !autoPulse;
+        if (Input.GetKeyDown(KeyCode.Alpha1)) mediumIndex = 0;
+        if (Input.GetKeyDown(KeyCode.Alpha2)) mediumIndex = 1;
+        if (Input.GetKeyDown(KeyCode.Alpha3)) mediumIndex = 2;
+
+        float move = 0f;
+        if (Input.GetKey(KeyCode.RightArrow) || Input.GetKey(KeyCode.D)) move += 1f;
+        if (Input.GetKey(KeyCode.LeftArrow) || Input.GetKey(KeyCode.A)) move -= 1f;
+#endif
+        if (move != 0f)
+        {
+            var p = target.position;
+            p.x = Mathf.Clamp(p.x + move * 3f * Time.deltaTime, MinTargetX, MaxTargetX);
+            target.position = p;
+        }
+    }
+
+    private void EmitPulse()
+    {
+        txActive = true; rxActive = false;
+        txRadius = 0.05f;
+        emitTime = Time.time;
+        tofScene = -1f;
+    }
+
+    private void StepWaves()
+    {
+        float v = SceneSpeed;
+
+        if (txActive)
+        {
+            txRadius += v * Time.deltaTime;
+            if (txRadius >= Dist) // фронт достиг цели — рождается эхо
+            {
+                txActive = false;
+                rxActive = true;
+                rxRadius = 0.05f;
+            }
+        }
+
+        if (rxActive)
+        {
+            rxRadius += v * Time.deltaTime;
+            if (rxRadius >= Dist) // эхо вернулось к приёмнику
+            {
+                rxActive = false;
+                tofScene = Time.time - emitTime;
+                measuredDist = v * tofScene / 2f; // d = c·t/2
+            }
+        }
+    }
+
+    private void SetRing(LineRenderer lr, Vector3 center, float radius, bool on)
+    {
+        lr.enabled = on && radius > 0.01f;
+        if (!lr.enabled) return;
+        for (int i = 0; i < RingPoints; i++)
+        {
+            float a = i * Mathf.PI * 2f / RingPoints;
+            lr.SetPosition(i, center + new Vector3(Mathf.Cos(a) * radius, 0.06f, Mathf.Sin(a) * radius));
+        }
+        // затухание с расстоянием (закон обратных квадратов — упрощённо)
+        var c = lr.startColor;
+        c.a = Mathf.Clamp01(2.2f / (1f + radius * 0.4f));
+        lr.startColor = c; lr.endColor = c;
+    }
+
+    private void UpdateRings()
+    {
+        var e = new Vector3(emitter.position.x, 0f, emitter.position.z);
+        var t = new Vector3(target.position.x, 0f, target.position.z);
+        SetRing(txRing, e, txRadius, txActive);
+        SetRing(rxRing, t, rxRadius, rxActive);
+    }
+
+    private void UpdateInfo()
+    {
+        float realC = mediumSpeeds[mediumIndex];
+        float d = Dist;
+        // эквивалентное «реальное» время пролёта при настоящей скорости звука
+        float realTofUs = 2f * d / realC * 1e6f;
+
+        string measured = measuredDist > 0
+            ? string.Format("{0:F2} м", measuredDist)
+            : "—";
+        string err = measuredDist > 0
+            ? string.Format("{0:F1} см", Mathf.Abs(measuredDist - d) * 100f)
+            : "—";
+
+        infoText.text =
+            "УЛЬТРАЗВУКОВОЙ ДАЛЬНОМЕР  (метод эхолокации)\n" +
+            string.Format("Среда: {0}   c = {1:F0} м/с\n", mediumNames[mediumIndex], realC) +
+            string.Format("Истинное расстояние до цели:  {0:F2} м\n", d) +
+            string.Format("Измеренное (d = c·t/2):  {0}\n", measured) +
+            string.Format("Погрешность:  {0}\n", err) +
+            string.Format("Время пролёта в реальном масштабе:  {0:F0} мкс\n", realTofUs) +
+            (autoPulse ? "Режим: автоматические импульсы" : "Режим: ручной (ПРОБЕЛ)");
+    }
+
+    // ------------------------- «Осциллограф» -------------------------
+
+    private void DrawScope()
+    {
+        var bg = new Color(0.05f, 0.07f, 0.10f, 0.92f);
+        var grid = new Color(0.15f, 0.2f, 0.27f, 1f);
+        var txc = new Color(0.2f, 0.9f, 1f, 1f);
+        var rxc = new Color(1f, 0.6f, 0.1f, 1f);
+
+        var px = new Color[ScopeW * ScopeH];
+        for (int i = 0; i < px.Length; i++) px[i] = bg;
+
+        // сетка
+        for (int gx = 0; gx < ScopeW; gx += ScopeW / 10)
+            for (int y = 0; y < ScopeH; y++) px[y * ScopeW + gx] = grid;
+        for (int gy = 0; gy < ScopeH; gy += ScopeH / 4)
+            for (int x = 0; x < ScopeW; x++) px[gy * ScopeW + x] = grid;
+
+        int baseY = 18;
+        for (int x = 0; x < ScopeW; x++) px[baseY * ScopeW + x] = grid * 1.6f;
+
+        // ось времени: окно = время пролёта при максимальной дистанции
+        float window = 2f * (MaxTargetX - EmitterX) / SceneSpeed * 1.05f;
+
+        // зондирующий импульс при t = 0
+        DrawPulse(px, 6, baseY, txc);
+
+        // эхо: позиция по текущему/последнему измерению
+        float echoT = -1f;
+        if (rxActive || txActive) echoT = 2f * Dist / SceneSpeed;     // ожидаемое
+        else if (tofScene > 0) echoT = tofScene;                      // измеренное
+        if (echoT > 0)
+        {
+            int ex = 6 + (int)(echoT / window * (ScopeW - 12));
+            if (ex < ScopeW - 8)
+            {
+                // амплитуда эха меньше из-за затухания
+                DrawPulse(px, ex, baseY, rxc, 0.55f);
+            }
+        }
+
+        // бегущая развёртка после излучения
+        if (emitTime > 0 && (txActive || rxActive))
+        {
+            float t = Time.time - emitTime;
+            int sx = 6 + (int)(t / window * (ScopeW - 12));
+            if (sx < ScopeW)
+                for (int y = 0; y < ScopeH; y++)
+                    px[y * ScopeW + sx] = new Color(0.5f, 0.6f, 0.7f, 1f);
+        }
+
+        scopeTex.SetPixels(px);
+        scopeTex.Apply(false);
+    }
+
+    private void DrawPulse(Color[] px, int cx, int baseY, Color c, float amp = 1f)
+    {
+        int h = (int)((ScopeH - baseY - 14) * amp);
+        for (int dx = -4; dx <= 4; dx++)
+        {
+            int x = cx + dx;
+            if (x < 0 || x >= ScopeW) continue;
+            int hh = (int)(h * (1f - Mathf.Abs(dx) / 5f));
+            for (int y = baseY; y < baseY + hh; y++)
+                px[y * ScopeW + x] = c;
+        }
+    }
+}
